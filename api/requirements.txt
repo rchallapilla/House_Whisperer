@@ -6,3 +6,10 @@ python-multipart==0.0.18
 PyPDF2==3.0.1
 numpy>=1.26.0
 python-dotenv==1.0.0
+langchain
+langchain-community
+langchain-openai
+langchain-qdrant
+langgraph
+qdrant-client
+langchain-text-splitters

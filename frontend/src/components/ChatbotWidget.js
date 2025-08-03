@@ -9,7 +9,7 @@ const ChatbotWidget = () => {
     {
       id: 1,
       type: 'bot',
-      content: 'Hello! I\'m your Home Inspection AI Assistant. I can help you understand your inspection report, answer questions about your property, and provide insights about maintenance and repairs. How can I help you today?',
+      content: 'Hello! I\'m your Home Inspector AI Assistant. I can help you with questions about InterNACHI standards, NCHILB regulations, and inspection best practices. Ask me anything about proper inspection procedures, code requirements, or compliance standards. How can I help you today?',
       timestamp: new Date(),
     },
   ]);
@@ -86,11 +86,14 @@ const ChatbotWidget = () => {
   };
 
   const handleSendMessage = async () => {
+    console.log('handleSendMessage called');
     if (!inputValue.trim()) return;
 
     const userMessage = inputValue.trim();
+    console.log('User message:', userMessage);
     setInputValue('');
     addMessage('user', userMessage);
+    console.log('User message added to chat');
     setIsLoading(true);
 
     try {
@@ -116,53 +119,147 @@ const ChatbotWidget = () => {
         const data = await response.json();
         addMessage('bot', data.answer);
       } else {
-        // Use general chat endpoint for general home inspection questions
-        const response = await fetch('/api/chat', {
+        // Use RAG chat endpoint for inspector questions with SSE streaming
+        console.log('Starting RAG chat request with SSE...');
+        const apiUrl = process.env.REACT_APP_API_URL || '';
+        console.log('API URL:', apiUrl);
+        console.log('Sending message:', userMessage);
+        
+        const response = await fetch(`${apiUrl}/api/chat`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
+            'Accept': 'text/event-stream',
           },
           body: JSON.stringify({
-            developer_message: 'You are a helpful home inspection AI assistant. Provide clear, practical advice about home inspection reports, property maintenance, and real estate concerns. Keep responses concise and actionable.',
-            user_message: userMessage,
-            model: 'gpt-4o-mini'
+            message: userMessage,
+            sessionId: `session-${Date.now()}`
           }),
         });
         
+        console.log('Response status:', response.status);
+        console.log('Response ok:', response.ok);
+        
         if (!response.ok) {
+          console.error('Response not ok:', response.status, response.statusText);
           throw new Error(`HTTP error! status: ${response.status}`);
         }
 
-        // General chat returns streaming text
+        // Handle SSE streaming response
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
-        let botMessage = '';
-
-        // Add empty bot message to start streaming
-        const botMessageId = Date.now();
-        const initialBotMessage = {
-          id: botMessageId,
+        let buffer = '';
+        let currentBotMessageId = null;
+        const requestStartTime = Date.now();
+        let accumulatedResponse = '';
+        let responseSources = [];
+        
+        // Add initial bot message for streaming updates
+        const botMessage = {
+          id: Date.now(),
           type: 'bot',
-          content: '',
+          content: '🤖 Starting analysis...',
           timestamp: new Date(),
         };
-        setMessages(prev => [...prev, initialBotMessage]);
+        currentBotMessageId = botMessage.id;
+        setMessages(prev => [...prev, botMessage]);
         
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          
-          const chunk = decoder.decode(value);
-          botMessage += chunk;
-          
-          // Update the last message (bot's response) with streaming content
-          setMessages(prev => 
-            prev.map(msg => 
-              msg.id === botMessageId 
-                ? { ...msg, content: botMessage }
-                : msg
-            )
-          );
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = lines.pop(); // Keep incomplete line in buffer
+            
+            for (const line of lines) {
+              if (line.startsWith('data: ')) {
+                try {
+                  const jsonStr = line.slice(6);
+                  console.log('Parsing SSE line:', jsonStr.substring(0, 100) + (jsonStr.length > 100 ? '...' : ''));
+                  const data = JSON.parse(jsonStr);
+                  
+                  if (data.status === 'progress') {
+                    // Update the bot message with progress and timing
+                    const elapsed = data.elapsed_seconds || ((Date.now() - requestStartTime) / 1000);
+                    setMessages(prev => prev.map(msg => 
+                      msg.id === currentBotMessageId 
+                        ? { ...msg, content: `🤖 ${data.message} (${elapsed.toFixed(1)}s)` }
+                        : msg
+                    ));
+                  } else if (data.status === 'response_start') {
+                    // Response is starting - show metadata
+                    setMessages(prev => prev.map(msg => 
+                      msg.id === currentBotMessageId 
+                        ? { ...msg, content: `🤖 Generating response... (${data.response_length} chars expected)` }
+                        : msg
+                    ));
+                  } else if (data.status === 'response_chunk') {
+                    // Accumulate response chunks and update UI in real-time
+                    accumulatedResponse += data.chunk;
+                    
+                    setMessages(prev => prev.map(msg => 
+                      msg.id === currentBotMessageId 
+                        ? { ...msg, content: accumulatedResponse }
+                        : msg
+                    ));
+                  } else if (data.status === 'sources') {
+                    // Store sources for final display
+                    responseSources = data.sources;
+                  } else if (data.status === 'complete') {
+                    // Final completion - add timing and sources to accumulated response
+                    const totalTime = data.total_time_seconds || ((Date.now() - requestStartTime) / 1000);
+                    let finalResponse = accumulatedResponse;
+                    
+                    // Add timing info
+                    finalResponse += `\n\n⏱️ **Response Time: ${totalTime.toFixed(1)} seconds**`;
+                    
+                    // Add sources if available
+                    if (responseSources && responseSources.length > 0) {
+                      const sourcesText = '\n\n📚 Sources:\n' + responseSources.map(s => 
+                        `• ${s.source} (relevance: ${(s.score * 100).toFixed(1)}%)`
+                      ).join('\n');
+                      finalResponse += sourcesText;
+                    }
+                    
+                    // Update the bot message with final response including timing and sources
+                    setMessages(prev => prev.map(msg => 
+                      msg.id === currentBotMessageId 
+                        ? { ...msg, content: finalResponse }
+                        : msg
+                    ));
+                    
+                    console.log(`SSE streaming completed in ${totalTime.toFixed(1)} seconds`); // Debug log
+                    break;
+                  } else if (data.status === 'error') {
+                    // Error response
+                    setMessages(prev => prev.map(msg => 
+                      msg.id === currentBotMessageId 
+                        ? { ...msg, content: `❌ Error: ${data.message}` }
+                        : msg
+                    ));
+                    break;
+                  }
+                } catch (parseError) {
+                  console.error('Failed to parse SSE data:', parseError);
+                  console.error('Line causing error:', line);
+                  console.error('Line length:', line.length);
+                  
+                  // If it's a complete status but parsing failed, try to display error
+                  if (line.includes('"status":"complete"')) {
+                    setMessages(prev => prev.map(msg => 
+                      msg.id === currentBotMessageId 
+                        ? { ...msg, content: '❌ Response received but failed to parse. Check console for details.' }
+                        : msg
+                    ));
+                  }
+                }
+              }
+            }
+          }
+        } finally {
+          reader.releaseLock();
         }
       }
       
@@ -310,52 +407,20 @@ const ChatbotWidget = () => {
               <div ref={messagesEndRef} />
             </div>
 
-            {/* PDF Upload Area */}
-            {!uploadedPdf && (
-              <div className="px-4 pb-2">
-                <div
-                  {...getRootProps()}
-                  className={`border-2 border-dashed rounded-lg p-4 text-center cursor-pointer transition-colors ${
-                    isDragActive
-                      ? 'border-blue-400 bg-blue-50'
-                      : 'border-gray-300 hover:border-blue-400 hover:bg-blue-50'
-                  }`}
-                >
-                  <input {...getInputProps()} />
-                  <FileText size={24} className="mx-auto text-gray-400 mb-2" />
-                  <p className="text-sm text-gray-600">
-                    {isDragActive
-                      ? 'Drop your inspection report here'
-                      : 'Upload your inspection report PDF'}
-                  </p>
-                  <p className="text-xs text-gray-500 mt-1">
-                    Drag & drop or click to browse
-                  </p>
-                </div>
-              </div>
-            )}
-
-            {/* Uploaded PDF Info */}
-            {uploadedPdf && (
-              <div className="px-4 pb-2">
-                <div className="bg-green-50 border border-green-200 rounded-lg p-3">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center space-x-2">
-                      <FileText size={16} className="text-green-600" />
-                      <span className="text-sm font-medium text-green-800">
-                        {uploadedPdf.name}
-                      </span>
-                    </div>
-                    <button
-                      onClick={removePdf}
-                      className="text-green-600 hover:text-green-800"
-                    >
-                      <X size={16} />
-                    </button>
+            {/* Info Section - No PDF Upload Needed */}
+            <div className="px-4 pb-2">
+              <div className="bg-blue-50 border border-blue-200 rounded-lg p-3">
+                <div className="flex items-center space-x-2">
+                  <Bot size={16} className="text-blue-600" />
+                  <div className="text-sm text-blue-800">
+                    <p className="font-medium">NC Inspector AI Assistant</p>
+                    <p className="text-xs text-blue-600 mt-1">
+                      Ask questions about NC building codes, inspection standards, and licensing requirements
+                    </p>
                   </div>
                 </div>
               </div>
-            )}
+            </div>
 
             {/* Input Area */}
             <div className="p-4 border-t border-gray-200">
